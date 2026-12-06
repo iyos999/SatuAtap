@@ -150,8 +150,8 @@ rm -rf "$BUILD_DIR" "$PAYLOAD_DIR" "$IPA_PATH"
 mkdir -p "$BUILD_DIR" "$SYM_DIR" "$OBJ_DIR"
 
 SKIP_TAURI_XCODE_SCRIPT=1 xcodebuild \
-  -project "$ROOT_DIR/src-tauri/gen/apple/satuatap.xcodeproj" \
-  -target "satuatap_iOS" \
+  -project "$ROOT_DIR/src-tauri/gen/apple/multi-agent-account-manager.xcodeproj" \
+  -target "multi-agent-account-manager_iOS" \
   -configuration release \
   -sdk iphoneos \
   CONFIGURATION_BUILD_DIR="$BUILD_DIR" \
