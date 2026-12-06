@@ -1,11 +1,11 @@
 [package]
-name = "satuatap"
+name = "multi-agent-account-manager"
 version = "0.5.2"
 edition = "2021"
 rust-version = "1.85"
 
 [lib]
-name = "satuatap_lib"
+name = "multi_agent_account_manager_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
