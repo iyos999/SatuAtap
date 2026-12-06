@@ -1,5 +1,10 @@
 const APP_COMMANDS: &[&str] = &[
   "get_manager_state",
+  "get_lock_state",
+  "unlock_store",
+  "setup_store_passphrase",
+  "change_store_passphrase",
+  "lock_store",
   "select_provider",
   "add_account",
   "rename_account",

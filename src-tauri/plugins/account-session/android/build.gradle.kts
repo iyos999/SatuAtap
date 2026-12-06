@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.ldjx.accountmanager.session"
+    namespace = "id.iyos999.satuatap.session"
     compileSdk = 36
 
     defaultConfig {

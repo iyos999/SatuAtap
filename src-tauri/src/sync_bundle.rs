@@ -30,6 +30,12 @@ pub const MAX_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
   Some(v) => v,
+  // SatuAtap note: this is the upstream author's public relay (ldjx7). The
+  // relay is a blind store — it only ever sees ciphertext + token hashes, so
+  // it cannot read synced data. Deploying our own relay worker (same code in
+  // relay-worker/, our own Cloudflare account) is a follow-up; until then the
+  // upstream relay stays as the default. Override at build time with
+  // MAAM_RELAY_URL.
   None => "https://sync.ldjx7.qzz.io",
 };
 type _HmacCheck = Hmac<Sha256>;
@@ -907,7 +913,7 @@ async fn relay_http_request(
   {
     let _ = app;
     let client = crate::platform::new_reqwest_client_builder()
-      .user_agent("MultiAgentAccountManager/0.2")
+      .user_agent("SatuAtap/0.5.2")
       .https_only(true)
       .redirect(reqwest::redirect::Policy::none())
       .connect_timeout(Duration::from_secs(15))
@@ -1342,7 +1348,7 @@ fn build_github_headers(token: &str) -> HashMap<String, String> {
   );
   headers.insert(
     "User-Agent".to_string(),
-    "MultiAgentAccountManager/0.5".to_string(),
+    "SatuAtap/0.5.2".to_string(),
   );
   headers
 }
@@ -1384,7 +1390,7 @@ async fn cloud_http_request(
       reqwest::redirect::Policy::none()
     };
     let client = crate::platform::new_reqwest_client_builder()
-      .user_agent("MultiAgentAccountManager/0.5")
+      .user_agent("SatuAtap/0.5.2")
       .redirect(policy)
       .connect_timeout(Duration::from_secs(15))
       .timeout(Duration::from_secs(30))
@@ -1797,7 +1803,7 @@ pub async fn download_cloud_sync_bundle(
             let mut raw_headers = HashMap::new();
             raw_headers.insert(
               "User-Agent".to_string(),
-              "MultiAgentAccountManager/0.5".to_string(),
+              "SatuAtap/0.5.2".to_string(),
             );
             let (raw_st, raw_body) =
               cloud_http_request(app, "GET", &safe_raw_url, raw_headers, None, true).await?;
@@ -1948,7 +1954,7 @@ async fn webdav_http_request(
   {
     let _ = app;
     let client = crate::platform::new_reqwest_client_builder()
-      .user_agent("MultiAgentAccountManager/0.2")
+      .user_agent("SatuAtap/0.5.2")
       .redirect(reqwest::redirect::Policy::none())
       .connect_timeout(Duration::from_secs(15))
       .timeout(Duration::from_secs(30))
@@ -2217,7 +2223,7 @@ mod tests {
     assert!(normalize_cloudflare_slot_target("https://sync.example.workers.dev", "bad/slot", "12345678").is_err());
 
     assert_eq!(
-      normalize_github_gist_id("https://gist.github.com/ldjx7/0123456789abcdef0123456789abcdef")
+      normalize_github_gist_id("https://gist.github.com/satuatap/0123456789abcdef0123456789abcdef")
         .unwrap()
         .as_deref(),
       Some("0123456789abcdef0123456789abcdef")

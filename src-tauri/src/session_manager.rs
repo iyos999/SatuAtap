@@ -13,15 +13,16 @@ use crate::site_adapters::{self, SiteAdaptersSnapshot};
 use crate::storage::GroupChatMessage;
 use crate::storage::GroupThreadBinding;
 use crate::storage::{
-  detect_conflicts, load_or_migrate_store, normalize_reply_sound_preset, normalize_ui_zoom_percent,
-  normalize_uuid, now_ms, save_store_atomic, AccountKey,
-  AccountRecord, AccountsStoreFile, AppSettings, AuthState, CloudSyncProvider, ConflictItem,
-  CueDirectChatRecord, CustomProviderRecord, DirectApprovalRequest, DirectChatTopic,
-  ExternalAgentKind, ExternalAgentRecord, GroupChatRecord, GroupMediaAttachment, GroupMemberRole,
-  GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode, PromptTemplate, ProxyPool, QuotaDetail,
-  SubscriptionNode,
+  decrypt_store_bytes, detect_conflicts, encrypt_store_bytes, load_or_migrate_store,
+  migrate_from_value, normalize_reply_sound_preset, normalize_ui_zoom_percent, normalize_uuid,
+  now_ms, save_store_atomic, AccountKey, AccountRecord, AccountsStoreFile, AppSettings,
+  AuthState, CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
+  DirectApprovalRequest, DirectChatTopic, ExternalAgentKind, ExternalAgentRecord, GroupChatRecord,
+  GroupMediaAttachment, GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode,
+  PromptTemplate, ProxyPool, QuotaDetail, StoreEncryption, SubscriptionNode,
 };
 use serde::Serialize;
+use serde_json::Value;
 #[cfg(desktop)]
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +36,7 @@ use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
-pub const APP_TITLE: &str = "叠号";
+pub const APP_TITLE: &str = "SatuAtap";
 const MAX_GROUP_MEMBERS: usize = 30;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
@@ -4339,6 +4340,19 @@ pub struct ManagerSnapshot {
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default)]
   pub prompt_templates: Vec<PromptTemplate>,
+  /// True when accounts.json is an encrypted envelope not yet unlocked.
+  #[serde(default)]
+  pub store_locked: bool,
+  /// True when accounts.json is stored encrypted (locked or unlocked).
+  #[serde(default)]
+  pub store_encrypted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreLockState {
+  pub locked: bool,
+  pub encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4558,6 +4572,10 @@ struct InnerState {
   store_path: PathBuf,
   app_data_dir: PathBuf,
   store: AccountsStoreFile,
+  /// Derived encryption material for the on-disk store (None = plaintext store).
+  store_encryption: Option<StoreEncryption>,
+  /// True when accounts.json is an encrypted envelope not yet unlocked.
+  store_locked: bool,
   conflicts: Vec<ConflictItem>,
   selected_provider_id: ProviderId,
   active_slot: Option<ActiveSessionSlot>,
@@ -5061,6 +5079,8 @@ impl SessionManager {
         store_path,
         app_data_dir,
         store: loaded.store,
+        store_encryption: None,
+        store_locked: loaded.locked,
         conflicts: loaded.conflicts,
         selected_provider_id: initial_provider,
         active_slot: None,
@@ -5366,7 +5386,7 @@ impl SessionManager {
     }
     let payload = AiReplyNotificationPayload {
       kind: "test".to_string(),
-      title: "叠号 · 通知测试".to_string(),
+      title: "SatuAtap · 通知测试".to_string(),
       body: "AI 回复通知已启用".to_string(),
       provider_id: None,
       account_uuid: None,
@@ -5387,11 +5407,11 @@ impl SessionManager {
           perm = notif.request_permission().unwrap_or(PermissionState::Denied);
         }
         if perm != PermissionState::Granted {
-          return Err("系统通知权限未授予，请在系统设置中允许「叠号」发送通知".to_string());
+          return Err("系统通知权限未授予，请在系统设置中允许「SatuAtap」发送通知".to_string());
         }
         notif
           .builder()
-          .title("叠号 · 通知测试")
+          .title("SatuAtap · 通知测试")
           .body("AI 回复通知已启用")
           .show()
           .map_err(|e| format!("发送测试通知失败: {e}"))
@@ -5501,6 +5521,8 @@ impl SessionManager {
       protocol_capture_enabled: locked.protocol_capture_enabled,
       custom_providers: locked.store.custom_providers.clone(),
       prompt_templates: locked.store.prompt_templates.clone(),
+      store_locked: locked.store_locked,
+      store_encrypted: locked.store_encryption.is_some() || locked.store_locked,
     }
   }
 
@@ -5666,6 +5688,142 @@ impl SessionManager {
     Self::snapshot_from_locked(&locked)
   }
 
+  /// Current lock state of the on-disk store.
+  pub async fn store_lock_state(&self) -> StoreLockState {
+    let locked = self.inner.lock().await;
+    StoreLockState {
+      locked: locked.store_locked,
+      encrypted: locked.store_encryption.is_some() || locked.store_locked,
+    }
+  }
+
+  /// Unlock an encrypted store with its passphrase. Reads accounts.json again
+  /// and decrypts it; on success the store and the derived key stay in memory
+  /// until locked. A wrong passphrase fails here and nothing is changed.
+  pub async fn unlock_store(&self, passphrase: &str) -> Result<ManagerSnapshot, String> {
+    let (raw, store_path) = {
+      let locked = self.inner.lock().await;
+      if !locked.store_locked {
+        return Err("Penyimpanan tidak terkunci".to_string());
+      }
+      let raw = std::fs::read_to_string(&locked.store_path)
+        .map_err(|e| format!("Gagal membaca accounts.json: {e}"))?;
+      (raw, locked.store_path.clone())
+    };
+    let (plain_bytes, enc) = decrypt_store_bytes(&raw, passphrase)?;
+    let parsed: Value = serde_json::from_slice(&plain_bytes)
+      .map_err(|_| "Isi penyimpanan terenkripsi rusak".to_string())?;
+    let (store, migrated) = migrate_from_value(parsed)
+      .map_err(|reason| format!("Gagal memuat penyimpanan terenkripsi: {reason}"))?;
+    if migrated {
+      save_store_atomic(&store_path, &store, Some(&enc))?;
+    }
+    let mut locked = self.inner.lock().await;
+    if !locked.store_locked {
+      return Ok(Self::snapshot_from_locked(&locked));
+    }
+    crate::providers::sync_custom_providers(&store.custom_providers);
+    locked.store = store;
+    locked.conflicts = detect_conflicts(&locked.store.accounts);
+    locked.store_encryption = Some(enc);
+    locked.store_locked = false;
+    locked.notice = None;
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// Set a passphrase for the on-disk store and encrypt the current store in
+  /// place. Fails when the store is locked (unlock first) or already
+  /// encrypted (use `change_store_passphrase`). The file is verified by
+  /// reading it back and decrypting it; on verification failure the previous
+  /// plaintext content is restored so no data is lost.
+  pub async fn setup_store_passphrase(&self, passphrase: &str) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    if locked.store_locked {
+      return Err("Penyimpanan terkunci — buka dulu dengan kata sandi lama".to_string());
+    }
+    if locked.store_encryption.is_some() {
+      return Err("Penyimpanan sudah terenkripsi — gunakan ubah kata sandi".to_string());
+    }
+    let plain = serde_json::to_vec(&locked.store)
+      .map_err(|e| format!("Gagal menyiapkan penyimpanan: {e}"))?;
+    let plain_backup = std::fs::read(&locked.store_path).ok();
+    let (_, enc) = encrypt_store_bytes(&plain, passphrase)?;
+    let path = locked.store_path.clone();
+    // Set the key first so any concurrent save through this manager encrypts too.
+    locked.store_encryption = Some(enc.clone());
+    if let Err(err) = save_store_atomic(&path, &locked.store, Some(&enc)) {
+      locked.store_encryption = None;
+      return Err(err);
+    }
+    let verify = (|| -> Result<(), String> {
+      let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Gagal memverifikasi penyimpanan: {e}"))?;
+      let (plain_bytes, _) = decrypt_store_bytes(&raw, passphrase)?;
+      let parsed: Value = serde_json::from_slice(&plain_bytes)
+        .map_err(|_| "Verifikasi isi penyimpanan gagal".to_string())?;
+      let _ = migrate_from_value(parsed)
+        .map_err(|reason| format!("Verifikasi isi penyimpanan gagal: {reason}"))?;
+      Ok(())
+    })();
+    if let Err(err) = verify {
+      locked.store_encryption = None;
+      if let Some(backup) = plain_backup {
+        let _ = std::fs::write(&path, backup);
+      }
+      return Err(format!("Verifikasi enkripsi gagal, data lama dipulihkan: {err}"));
+    }
+    locked.store_locked = false;
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// Change the store passphrase. Verifies the old passphrase against the
+  /// current encrypted file, then re-encrypts with a fresh salt.
+  pub async fn change_store_passphrase(
+    &self,
+    old_passphrase: &str,
+    new_passphrase: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    if locked.store_locked {
+      return Err("Penyimpanan terkunci — buka dulu".to_string());
+    }
+    if locked.store_encryption.is_none() {
+      return Err("Penyimpanan belum terenkripsi".to_string());
+    }
+    let path = locked.store_path.clone();
+    let raw = std::fs::read_to_string(&path)
+      .map_err(|e| format!("Gagal membaca penyimpanan: {e}"))?;
+    // Wrong old passphrase fails here (AES-GCM authentication).
+    let _ = decrypt_store_bytes(&raw, old_passphrase)?;
+    let plain = serde_json::to_vec(&locked.store)
+      .map_err(|e| format!("Gagal menyiapkan penyimpanan: {e}"))?;
+    let (_, new_enc) = encrypt_store_bytes(&plain, new_passphrase)?;
+    let old_enc = locked.store_encryption.clone();
+    locked.store_encryption = Some(new_enc.clone());
+    if let Err(err) = save_store_atomic(&path, &locked.store, Some(&new_enc)) {
+      locked.store_encryption = old_enc;
+      return Err(err);
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// Lock the store: wipe the in-memory key and clear decrypted data from
+  /// memory. The file on disk stays encrypted; the passphrase is required to
+  /// use the app again. Note: live WebView sessions keep running (their
+  /// cookies live in the WebView profile, not in the store).
+  pub async fn lock_store(&self) -> ManagerSnapshot {
+    let mut locked = self.inner.lock().await;
+    if let Some(mut enc) = locked.store_encryption.take() {
+      enc.key.iter_mut().for_each(|b| *b = 0);
+      enc.salt.iter_mut().for_each(|b| *b = 0);
+    }
+    locked.store = AccountsStoreFile::default();
+    locked.conflicts = Vec::new();
+    locked.store_locked = true;
+    locked.notice = Some("Penyimpanan dikunci — masukkan kata sandi untuk membuka".to_string());
+    Self::snapshot_from_locked(&locked)
+  }
+
   pub async fn run_startup_tasks(self: &Arc<Self>, app: &AppHandle) {
     #[cfg(desktop)]
     {
@@ -5803,7 +5961,7 @@ impl SessionManager {
           .is_some_and(|spec| spec.info.enabled);
         if in_cleanup || !exists {
           locked.store.last_committed = None;
-          let _ = save_store_atomic(&locked.store_path, &locked.store);
+          let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
           locked.notice = Some("上次记录的账号键不存在或已清理，已回到管理页".to_string());
           None
         } else if !enabled {
@@ -5851,7 +6009,7 @@ impl SessionManager {
       if deleted.is_ok() {
         let mut locked = self.inner.lock().await;
         locked.store.pending_cleanup.retain(|k| k != &key);
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
       }
     }
   }
@@ -6516,7 +6674,7 @@ impl SessionManager {
         }
       }
       locked.store.accounts.push(new_record);
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.accounts.pop();
         return Err(err);
       }
@@ -6543,7 +6701,7 @@ impl SessionManager {
             .store
             .accounts
             .retain(|a| !(a.provider_id == created_key.provider_id && a.uuid == created_key.uuid));
-          let _ = save_store_atomic(&locked.store_path, &locked.store);
+          let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
           return Err(err);
         }
       };
@@ -6798,7 +6956,7 @@ impl SessionManager {
       return Ok(Self::snapshot_from_locked(&locked));
     }
     let previous = std::mem::replace(&mut locked.store.accounts[index], updated);
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.accounts[index] = previous;
       return Err(err);
     }
@@ -6999,7 +7157,7 @@ impl SessionManager {
         }
       }
 
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
 
       #[cfg(desktop)]
@@ -7059,7 +7217,7 @@ impl SessionManager {
           });
         }
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       #[cfg(desktop)]
       for key in affected_keys {
@@ -7133,7 +7291,7 @@ impl SessionManager {
       }
       let prev = locked.store.settings.relay_proxy.clone();
       locked.store.settings.relay_proxy = next_cfg;
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.settings.relay_proxy = prev;
         return Err(err);
       }
@@ -8025,7 +8183,7 @@ impl SessionManager {
           target.cookie_expires_at_ms = None;
           target.cookie_session_only = false;
         }
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
         self.mark_store_dirty();
         let active = locked
           .active_slot
@@ -8094,7 +8252,7 @@ impl SessionManager {
           target.auth_state = AuthState::Unknown;
           target.auth_updated_at_ms = now_ms();
         }
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
         self.mark_store_dirty();
         locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可进入".to_string());
         Self::snapshot_from_locked(&locked)
@@ -8180,7 +8338,7 @@ impl SessionManager {
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
 
       let active_matches = locked
@@ -8225,7 +8383,7 @@ impl SessionManager {
     if self.delete_profile_for_key(app, &uuid).await.is_ok() {
       let mut locked = self.inner.lock().await;
       locked.store.pending_cleanup.retain(|k| k != &key);
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
     }
 
     if removed_via_relay {
@@ -8287,7 +8445,7 @@ impl SessionManager {
     for (slot_idx, record) in slot_indices.into_iter().zip(reordered.into_iter()) {
       locked.store.accounts[slot_idx] = record;
     }
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.accounts = previous;
       return Err(err);
     }
@@ -8461,7 +8619,7 @@ impl SessionManager {
       {
         target.cookie_expires_at_ms = Some(now_ms() + 90 * 86_400 * 1000);
         target.cookie_session_only = false;
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
       }
       if locked.cue_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
         locked.cue_browser_waiting_uuid = None;
@@ -9167,7 +9325,7 @@ impl SessionManager {
       return match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
         Ok(Ok(res)) => res,
         Ok(Err(_)) => Err("Cue 登录回调等待被中断".to_string()),
-        Err(_) => Err("等待浏览器授权超过 10 分钟；若稍后在浏览器点击「打开叠号」，仍会自动完成写入".to_string()),
+        Err(_) => Err("等待浏览器授权超过 10 分钟；若稍后在浏览器点击「打开SatuAtap」，仍会自动完成写入".to_string()),
       };
     }
 
@@ -9207,7 +9365,7 @@ impl SessionManager {
       return match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
         Ok(Ok(res)) => res,
         Ok(Err(_)) => Err("Cue 登录回调等待被中断".to_string()),
-        Err(_) => Err("等待浏览器授权超过 10 分钟，请在完成登录后回到「叠号」或粘贴 Token".to_string()),
+        Err(_) => Err("等待浏览器授权超过 10 分钟，请在完成登录后回到「SatuAtap」或粘贴 Token".to_string()),
       };
     }
 
@@ -9539,7 +9697,7 @@ impl SessionManager {
       if !dirty {
         return;
       }
-      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+      if save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()).is_err() {
         return;
       }
       self.mark_store_dirty();
@@ -9947,7 +10105,7 @@ impl SessionManager {
       } else {
         acc.cue_agents = next;
         acc.active_cue_agent_uid = next_active;
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
         self.mark_store_dirty();
         Some(Self::snapshot_from_locked(&locked))
       }
@@ -10083,7 +10241,7 @@ impl SessionManager {
         chat.thread_url = Some(format!("https://cue.im/chat/{}", target_agent.session_uid));
       }
 
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       locked.notice = Some(format!("已切换 Cue 角色：{}", target_agent.name));
       (target_agent.is_custom, Self::snapshot_from_locked(&locked))
@@ -10183,7 +10341,7 @@ impl SessionManager {
           role_prompt,
         });
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
     };
@@ -10228,7 +10386,7 @@ impl SessionManager {
           chat.messages.clear();
         }
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       (next_active, Self::snapshot_from_locked(&locked))
     };
@@ -10790,7 +10948,7 @@ impl SessionManager {
         target.lightweight_chat = true;
         target.auth_updated_at_ms = now_ms();
       }
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
     }
     self.mark_store_dirty();
     self.schedule_auth_cloud_push(app);
@@ -11002,7 +11160,7 @@ impl SessionManager {
           let html = Self::format_dot_oauth_callback_html(
             false,
             "授权校验失败",
-            "回调缺少授权码或 state 不匹配，请返回「叠号」重新发起登录。",
+            "回调缺少授权码或 state 不匹配，请返回「SatuAtap」重新发起登录。",
           );
           let resp = format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -11026,7 +11184,7 @@ impl SessionManager {
             let html = Self::format_dot_oauth_callback_html(
               true,
               "授权成功，可关闭此标签页",
-              "已完成 ChatGPT Dot 凭据同步，请返回「叠号」继续对话。",
+              "已完成 ChatGPT Dot 凭据同步，请返回「SatuAtap」继续对话。",
             );
             let resp = format!(
               "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -11658,7 +11816,7 @@ impl SessionManager {
         }
       }
       if store_dirty {
-        save_store_atomic(&locked.store_path, &locked.store)?;
+        save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       }
       let snap = Self::snapshot_from_locked(&locked);
       (is_active, is_authed, snap)
@@ -11759,7 +11917,7 @@ impl SessionManager {
         None
       };
       if persist {
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
         if status == GroupReplyStatus::Done {
           self.mark_store_dirty();
         }
@@ -11990,7 +12148,7 @@ impl SessionManager {
         let excess = msgs.len() - 80;
         msgs.drain(..excess);
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       let snap = Self::snapshot_from_locked(&locked);
       (proxy_url, timezone, external_agent, bound_thread, last_remote_event_id, ctx_prompt, user_msg_id, assistant_id, snap)
     };
@@ -12546,7 +12704,7 @@ impl SessionManager {
               msg.status = GroupReplyStatus::Done;
               msg.error = None;
             }
-            let _ = save_store_atomic(&locked.store_path, &locked.store);
+            let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
           }
         }
       }
@@ -12701,7 +12859,7 @@ impl SessionManager {
       target_msg.stage_label = Some("思考中…".to_string());
       target_msg.media.clear();
       target_msg.pending_approval = None;
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       let snap = Self::snapshot_from_locked(&locked);
       (proxy_url, timezone, external_agent, prompt, bound_thread, last_remote_event_id, ctx_prompt, retry_user_id, snap)
     };
@@ -12787,7 +12945,7 @@ impl SessionManager {
       } else {
         "已授权，继续执行…".to_string()
       });
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       let snap = Self::snapshot_from_locked(&locked);
       (proxy_url, bound_thread, approval, base_text, snap)
     };
@@ -13144,7 +13302,7 @@ impl SessionManager {
           uuid: uuid.clone(),
         });
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       locked.notice = Some(format!("已归档并开启新的 {} 对话", display_label));
       Self::snapshot_from_locked(&locked)
@@ -13188,7 +13346,7 @@ impl SessionManager {
       chat.thread_url = target.thread_url;
       chat.last_remote_event_id = target.last_remote_event_id;
       chat.messages = target.messages;
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       locked.notice = Some(format!("已切换到话题：{}", target.title));
       Self::snapshot_from_locked(&locked)
@@ -13224,7 +13382,7 @@ impl SessionManager {
         } else {
           chat.archived_topics.retain(|t| t.id != topic_id);
         }
-        save_store_atomic(&locked.store_path, &locked.store)?;
+        save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
         self.mark_store_dirty();
       }
       Self::snapshot_from_locked(&locked)
@@ -13294,7 +13452,7 @@ impl SessionManager {
           content,
         });
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
     };
@@ -13313,7 +13471,7 @@ impl SessionManager {
       let before = locked.store.prompt_templates.len();
       locked.store.prompt_templates.retain(|t| t.id != clean_id);
       if locked.store.prompt_templates.len() != before {
-        save_store_atomic(&locked.store_path, &locked.store)?;
+        save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
         self.mark_store_dirty();
       }
       Self::snapshot_from_locked(&locked)
@@ -13379,7 +13537,7 @@ impl SessionManager {
         created_at_ms: now_ms(),
       });
       crate::providers::sync_custom_providers(&locked.store.custom_providers);
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       if let Some(pid) = ProviderId::parse(&id) {
         locked.selected_provider_id = pid;
@@ -13454,7 +13612,7 @@ impl SessionManager {
         locked.selected_provider_id = ProviderId::muse();
       }
       crate::providers::sync_custom_providers(&locked.store.custom_providers);
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
       self.mark_store_dirty();
       #[cfg(desktop)]
       Self::apply_desktop_layout_locked(app, &locked);
@@ -13895,7 +14053,7 @@ impl SessionManager {
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
 
       #[cfg(desktop)]
       let closed = {
@@ -13930,7 +14088,7 @@ impl SessionManager {
         let snap = {
           let mut locked = self.inner.lock().await;
           locked.store.pending_cleanup.retain(|k| k != &key);
-          save_store_atomic(&locked.store_path, &locked.store)?;
+          save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
           Self::snapshot_from_locked(&locked)
         };
         if was_active {
@@ -14068,7 +14226,7 @@ impl SessionManager {
       locked.store.settings.reply_sound_custom_name = next_custom_name;
       locked.store.settings.reply_sound_custom_data_url = next_custom_data;
       locked.store.settings.notify_only_when_background = next_notify_bg_only;
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.settings = previous;
         return Err(err);
       }
@@ -14805,7 +14963,7 @@ impl SessionManager {
         ));
       }
 
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
     }
 
     let mut skipped_cookie_accounts = 0usize;
@@ -14895,7 +15053,7 @@ impl SessionManager {
           target.cookie_session_only = false;
         }
       }
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
       let mut notice = format!(
         "同步完成：新增 {} 个账号，更新 {} 个账号，写入 {} 个账号登录态",
         added_accounts, updated_accounts, imported_cookie_accounts
@@ -15214,7 +15372,7 @@ impl SessionManager {
         next.last_sync_status = st.to_string();
       }
       locked.store.settings.webdav = next;
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.settings.webdav = previous;
         return Err(err);
       }
@@ -15359,7 +15517,7 @@ impl SessionManager {
         "自动同步已关闭".to_string()
       };
       locked.store.settings.webdav = next;
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.settings.webdav = previous;
         return Err(err);
       }
@@ -15619,7 +15777,7 @@ impl SessionManager {
         w.gist_id = gid.to_string();
       }
       w.last_sync_status = status;
-      if save_store_atomic(&locked.store_path, &locked.store).is_ok() {
+      if save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()).is_ok() {
         Some(Self::snapshot_from_locked(&locked))
       } else {
         None
@@ -15979,7 +16137,7 @@ impl SessionManager {
       if persist {
         let previous = locked.store.settings.clone();
         locked.store.settings.ui_zoom_percent = next;
-        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
           locked.store.settings = previous;
           return Err(err);
         }
@@ -16167,7 +16325,7 @@ impl SessionManager {
     if locked.conflicts.is_empty() {
       locked.notice = None;
     }
-    save_store_atomic(&locked.store_path, &locked.store)?;
+    save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -16743,7 +16901,7 @@ impl SessionManager {
             } else if paint_ready {
               let prev_last = locked.store.last_committed.clone();
               locked.store.last_committed = Some(key.clone());
-              if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+              if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
                 locked.store.last_committed = prev_last;
                 locked.notice = Some(format!("提交账号记录写盘失败: {err}"));
                 DesktopSwitchPlan::Abort(Self::snapshot_from_locked(&locked))
@@ -18224,7 +18382,7 @@ impl SessionManager {
       if is_foreground_waiting {
         let prev_last = locked.store.last_committed.clone();
         locked.store.last_committed = Some(key.clone());
-        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
           locked.store.last_committed = prev_last;
           locked.active_slot = None;
           self.active_view_id.store(0, Ordering::SeqCst);
@@ -19149,7 +19307,7 @@ impl SessionManager {
 
       let prev_last = locked.store.last_committed.clone();
       locked.store.last_committed = Some(key.clone());
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.last_committed = prev_last;
         self.hide_foreground_slot(app, expected_seq, &mut locked).await;
         locked.notice = Some(format!("提交账号记录写盘失败，已回退管理页: {err}"));
@@ -19898,7 +20056,7 @@ impl SessionManager {
       target.cookie_expires_at_ms = None;
       target.cookie_session_only = false;
 
-      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+      if save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()).is_err() {
         return None;
       }
     }
@@ -19959,7 +20117,7 @@ impl SessionManager {
       }
       target.cookie_expires_at_ms = summary.expires_at_ms;
       target.cookie_session_only = summary.session_only;
-      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+      if save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()).is_err() {
         return;
       }
       Some(Self::snapshot_from_locked(&locked))
@@ -20158,7 +20316,7 @@ impl SessionManager {
       became_authenticated || (target.cookie_expires_at_ms.is_none() && !target.cookie_session_only);
 
     let snap_opt = if changed {
-      if save_store_atomic(&locked.store_path, &locked.store).is_ok() {
+      if save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()).is_ok() {
         Some(Self::snapshot_from_locked(locked))
       } else {
         None
@@ -20747,7 +20905,7 @@ impl SessionManager {
       };
       let new_id = record.id.clone();
       locked.store.group_chats.push(record);
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.group_chats.pop();
         return Err(err);
       }
@@ -20803,7 +20961,7 @@ impl SessionManager {
       locked.store.group_chats[idx]
         .thread_bindings
         .retain(|tb| valid_members.contains(&tb.member));
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.group_chats[idx].name = prev_name;
         locked.store.group_chats[idx].members = existing_members;
         locked.store.group_chats[idx].member_roles = prev_roles;
@@ -20927,7 +21085,7 @@ impl SessionManager {
         !changed_cue_role_members.contains(&(tb.member.provider_id.clone(), tb.member.uuid.clone()))
       });
     }
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.group_chats[idx].shared_context = prev_ctx;
       locked.store.group_chats[idx].shared_skills = prev_skills;
       locked.store.group_chats[idx].member_roles = prev_roles;
@@ -20974,7 +21132,7 @@ impl SessionManager {
     };
 
     locked.store.group_chats[idx].shared_context = final_ctx;
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.group_chats[idx].shared_context = prev;
       return Err(err);
     }
@@ -21001,7 +21159,7 @@ impl SessionManager {
         .position(|g| g.id == group_id)
         .ok_or_else(|| "未找到对应的群聊".to_string())?;
       let removed = locked.store.group_chats.remove(idx);
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
         locked.store.group_chats.insert(idx, removed);
         return Err(err);
       }
@@ -21090,7 +21248,7 @@ impl SessionManager {
       locked.store.external_agents.push(record);
     }
 
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.external_agents = prev_agents;
       locked.store.group_chats = prev_groups;
       return Err(err);
@@ -21130,7 +21288,7 @@ impl SessionManager {
       group.thread_bindings.retain(|tb| tb.member != removed_key);
     }
 
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.external_agents = prev_agents;
       locked.store.group_chats = prev_groups;
       return Err(err);
@@ -21163,7 +21321,7 @@ impl SessionManager {
     locked.store.group_chats[idx].workflow_mode = workflow_mode;
     locked.store.group_chats[idx].max_relay_hops = clamped_hops;
 
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.group_chats[idx].workflow_mode = prev_mode;
       locked.store.group_chats[idx].max_relay_hops = prev_hops;
       return Err(err);
@@ -21193,7 +21351,7 @@ impl SessionManager {
     locked.store.group_chats[idx]
       .thread_bindings
       .retain(|tb| tb.member != target_key);
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.group_chats[idx].thread_bindings = prev_bindings;
       return Err(err);
     }
@@ -21243,7 +21401,7 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       locked.store.group_chats[idx].messages = prev;
       return Err(err);
     }
@@ -21280,7 +21438,7 @@ impl SessionManager {
     if !keep_shared_context {
       locked.store.group_chats[idx].shared_context.clear();
     }
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
       let g = &mut locked.store.group_chats[idx];
       g.messages = prev_msgs;
       g.thread_bindings = prev_bindings;
@@ -21708,7 +21866,7 @@ impl SessionManager {
           msgs.drain(..excess);
         }
 
-        save_store_atomic(&locked.store_path, &locked.store)?;
+        save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref())?;
         (
           Self::snapshot_from_locked(&locked),
           user_id,
@@ -21895,7 +22053,7 @@ impl SessionManager {
             *slot = next_key.clone();
           }
         }
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
         Some((next_key, Self::snapshot_from_locked(&locked)))
       } else {
         None
@@ -22011,7 +22169,7 @@ impl SessionManager {
         let prev_content = std::mem::take(&mut msg_mut.content);
         let prev_error = msg_mut.error.take();
         msg_mut.status = GroupReplyStatus::Queued;
-        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
           let msg_revert = &mut locked.store.group_chats[g_idx].messages[msg_idx];
           msg_revert.status = prev_status;
           msg_revert.content = prev_content;
@@ -22182,7 +22340,7 @@ impl SessionManager {
         let prev_content = std::mem::replace(&mut m.content, final_text);
         let prev_error = m.error.take();
         m.status = GroupReplyStatus::Done;
-        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()) {
           if let Some(g_rev) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
             if let Some(m_rev) = g_rev.messages.iter_mut().find(|m| m.id == msg_id) {
               m_rev.status = prev_status;
@@ -22273,7 +22431,7 @@ impl SessionManager {
         None
       };
       if persist {
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
         if status == GroupReplyStatus::Done {
           self.mark_store_dirty();
         }
@@ -22548,7 +22706,7 @@ impl SessionManager {
           updated_at_ms: now_ms(),
         });
       }
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
       Some(Self::snapshot_from_locked(&locked))
     };
 
@@ -23095,7 +23253,7 @@ impl SessionManager {
         return;
       };
       m.media = media;
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      let _ = save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref());
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
@@ -24913,7 +25071,7 @@ impl SessionManager {
         });
         spawned.push((target_key, reply_msg_id, relay_prompt.clone(), next_visited.clone()));
       }
-      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+      if save_store_atomic(&locked.store_path, &locked.store, locked.store_encryption.as_ref()).is_err() {
         return;
       }
       let snap = Self::snapshot_from_locked(&locked);
@@ -25022,7 +25180,7 @@ mod tests {
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
     };
-    save_store_atomic(&store_path, &initial).unwrap();
+    save_store_atomic(&store_path, &initial, None).unwrap();
 
     let mgr = SessionManager::new(temp_dir.clone());
     let snap = mgr
@@ -25116,7 +25274,7 @@ mod tests {
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
     };
-    save_store_atomic(&store_path, &initial).unwrap();
+    save_store_atomic(&store_path, &initial, None).unwrap();
 
     let mgr = SessionManager::new(temp_dir.clone());
     let locked = mgr.inner.lock().await;
@@ -25352,7 +25510,7 @@ mod tests {
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
     };
-    save_store_atomic(&store_path, &initial).unwrap();
+    save_store_atomic(&store_path, &initial, None).unwrap();
 
     let mgr = SessionManager::new(temp_dir.clone());
 
@@ -25987,7 +26145,7 @@ mod tests {
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
     };
-    save_store_atomic(&store_path, &initial).unwrap();
+    save_store_atomic(&store_path, &initial, None).unwrap();
 
     let mgr = SessionManager::new(temp_dir.clone());
     let vid = 42u64;
@@ -26126,7 +26284,7 @@ mod tests {
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
     };
-    save_store_atomic(&store_path, &initial).unwrap();
+    save_store_atomic(&store_path, &initial, None).unwrap();
 
     let mgr = SessionManager::new(temp_dir.clone());
     let vid = 77u64;
@@ -26334,7 +26492,7 @@ mod tests {
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
     };
-    save_store_atomic(&store_path, &initial).unwrap();
+    save_store_atomic(&store_path, &initial, None).unwrap();
 
     let mgr = SessionManager::new(temp_dir.clone());
     let vid = 88u64;

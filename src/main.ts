@@ -2044,7 +2044,7 @@ async function openCommunityModal(force = false): Promise<void> {
 }
 
 function renderAppLogoSvg(className: string): string {
-  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="叠号" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
+  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="SatuAtap" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
 }
 
 function renderDesktopLeftRail(state: ManagerSnapshot): string {
@@ -4372,24 +4372,29 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "community") {
     const info = modal.data;
-    const qqQrSrc = info?.qrDataUrl || "/community-qr.jpg";
-    const wechatQrSrc = info?.wechatQrDataUrl || "/community-wechat-qr.jpg";
-    const groupNumber = info?.wechatId || "1134249277";
-    const telegramUrl = info?.telegramUrl || "https://t.me/+MvesIGdQFGxiODk9";
+    // SatuAtap: no QQ / WeChat / Telegram community — community.json leaves
+    // these empty, so fall back to "" and hide the rows instead of showing
+    // the upstream group's QR codes / group links.
+    const qqQrSrc = info?.qrDataUrl || "";
+    const wechatQrSrc = info?.wechatQrDataUrl || "";
+    const groupNumber = info?.wechatId || "";
+    const telegramUrl = info?.telegramUrl || "";
     const qrBody = modal.loading
       ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取最新交流群二维码…")}</span></div>`
-      : `
+      : qqQrSrc || wechatQrSrc
+        ? `
         <div class="community-qr-grid">
-          <div class="community-qr-item">
+          ${qqQrSrc ? `<div class="community-qr-item">
             <div class="community-qr-label">${tHtml("QQ 交流群")}</div>
             <div class="community-qr-frame"><img src="${escapeHtml(qqQrSrc)}" alt="${tHtml("QQ交流群二维码")}" class="community-qr-img" /></div>
-          </div>
-          <div class="community-qr-item">
+          </div>` : ""}
+          ${wechatQrSrc ? `<div class="community-qr-item">
             <div class="community-qr-label">${tHtml("微信交流群")}</div>
             <div class="community-qr-frame"><img src="${escapeHtml(wechatQrSrc)}" alt="${tHtml("微信交流群二维码")}" class="community-qr-img" /></div>
-          </div>
+          </div>` : ""}
         </div>
-      `;
+      `
+        : "";
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
@@ -4398,19 +4403,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-desc">${escapeHtml(t(info?.subtitle || "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法"))}</div>
           <div class="community-qr-stage">${qrBody}</div>
           <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "可扫码加入 QQ 群（群号 1134249277）或微信群，也可直接加入 Telegram 群组。"))}</div>
-          <div class="community-wechat-row">
+          ${groupNumber ? `<div class="community-wechat-row">
             <span>${tHtml("QQ 群号：")}<code>${escapeHtml(groupNumber)}</code></span>
             <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">${tHtml("复制群号")}</button>
-          </div>
-          <div class="community-wechat-row">
+          </div>` : ""}
+          ${telegramUrl ? `<div class="community-wechat-row">
             <span>${tHtml("Telegram 群组：")}</span>
             <button id="community-open-telegram-btn" class="btn mini-test-btn" data-telegram-url="${escapeHtml(telegramUrl)}" type="button">${tHtml("打开 Telegram 群")}</button>
             <button id="community-copy-telegram-btn" class="btn mini-test-btn" data-copy-telegram="${escapeHtml(telegramUrl)}" type="button">${tHtml("复制链接")}</button>
-          </div>
+          </div>` : ""}
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/ldjx7/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/Iyos999/SatuAtap/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
             <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
           </div>
         </div>
@@ -4777,10 +4782,23 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <label class="setting-row" for="modal-language-select">
             <span class="setting-label">${tHtml("界面语言")}</span>
             <select id="modal-language-select" class="modal-input setting-select">
+              <option value="id" lang="id" ${getLanguage() === "id" ? "selected" : ""}>Bahasa Indonesia</option>
               <option value="zh-CN" lang="zh-CN" ${getLanguage() === "zh-CN" ? "selected" : ""}>简体中文</option>
               <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
             </select>
           </label>
+          <div class="setting-row">
+            <span class="setting-label">${tHtml("本地存储加密")}</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <span>${state.storeEncrypted ? t("已加密") : t("未加密")}</span>
+              ${
+                state.storeEncrypted
+                  ? `<button id="modal-store-change-btn" class="btn mini-test-btn" type="button">${tHtml("修改密码")}</button>
+                     <button id="modal-store-lock-btn" class="btn mini-test-btn" type="button">${tHtml("锁定")}</button>`
+                  : `<button id="modal-store-setup-btn" class="btn mini-test-btn" type="button">${tHtml("设置密码")}</button>`
+              }
+            </div>
+          </div>
           <div class="notify-sound-panel">
             <div class="notify-sound-row">
               <span class="notify-sound-label">${tHtml("字体与界面缩放")}</span>
@@ -10879,11 +10897,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value !== "zh-CN" && value !== "en") return;
+    if (value !== "id" && value !== "zh-CN" && value !== "en") return;
     setLanguage(value);
     void syncNativeLanguage();
     rerenderPreservingScroll();
     document.querySelector<HTMLSelectElement>("#modal-language-select")?.focus({ preventScroll: true });
+  });
+
+  document.querySelector<HTMLButtonElement>("#modal-store-setup-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "none" });
+    showStorePassphraseOverlay("setup");
+  });
+  document.querySelector<HTMLButtonElement>("#modal-store-change-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "none" });
+    showStorePassphraseOverlay("change");
+  });
+  document.querySelector<HTMLButtonElement>("#modal-store-lock-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "none" });
+    await callCommand("lock_store");
+    showStoreLockOverlay();
   });
 
   const syncZoomControlsDom = (zoomVal: number) => {
@@ -14992,6 +15024,196 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
   });
 }
 
+/* ---- Store lock (SatuAtap at-rest encryption for accounts.json) ---- */
+const STORE_SETUP_DISMISS_KEY = "satuatap_store_setup_dismissed";
+let storeOverlayEl: HTMLDivElement | null = null;
+
+function closeStoreOverlay(): void {
+  storeOverlayEl?.remove();
+  storeOverlayEl = null;
+}
+
+function storeSetupDismissed(): boolean {
+  try {
+    return localStorage.getItem(STORE_SETUP_DISMISS_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setStoreSetupDismissed(): void {
+  try {
+    localStorage.setItem(STORE_SETUP_DISMISS_KEY, "1");
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function storeOverlayShell(title: string, bodyHtml: string): HTMLDivElement {
+  const el = document.createElement("div");
+  el.id = "satuatap-store-overlay";
+  el.setAttribute(
+    "style",
+    "position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.62);padding:16px;box-sizing:border-box;"
+  );
+  el.innerHTML = `
+    <div class="modal-card" style="max-width:440px;width:100%;max-height:90vh;overflow:auto;">
+      <div class="modal-title">${escapeHtml(title)}</div>
+      ${bodyHtml}
+    </div>`;
+  document.body.appendChild(el);
+  return el;
+}
+
+function storeOverlayError(el: HTMLDivElement, message: string): void {
+  const errEl = el.querySelector<HTMLElement>("[data-store-error]");
+  if (errEl) {
+    errEl.textContent = message;
+    errEl.style.display = "block";
+  }
+}
+
+/** Full-screen lock screen shown when accounts.json is an encrypted envelope. */
+function showStoreLockOverlay(): void {
+  closeStoreOverlay();
+  const el = storeOverlayShell(
+    t("本地存储已锁定"),
+    `
+    <p style="margin:4px 0 12px;">${tHtml("请输入存储密码以解锁")}</p>
+    <p style="margin:0 0 12px;opacity:0.75;">${tHtml("忘记密码将无法恢复，只能通过 .maam 备份恢复数据。")}</p>
+    <input data-store-passphrase class="modal-input" type="password" autocomplete="current-password"
+      placeholder="${escapeHtml(t("存储密码"))}" style="width:100%;margin-bottom:12px;" />
+    <p data-store-error style="display:none;color:#e5484d;margin:0 0 12px;"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button data-store-unlock class="btn primary" type="button">${tHtml("解锁")}</button>
+    </div>`
+  );
+  storeOverlayEl = el;
+  const input = el.querySelector<HTMLInputElement>("[data-store-passphrase]");
+  const unlockBtn = el.querySelector<HTMLButtonElement>("[data-store-unlock]");
+  const submit = async () => {
+    const passphrase = input?.value ?? "";
+    if (!passphrase) return;
+    if (unlockBtn) unlockBtn.disabled = true;
+    try {
+      const next = await invoke<ManagerSnapshot>("unlock_store", { passphrase });
+      snapshot = next;
+      closeStoreOverlay();
+      // Reload so bootstrap runs again with the unlocked store.
+      window.location.reload();
+    } catch (err) {
+      storeOverlayError(el, String(err));
+      if (unlockBtn) unlockBtn.disabled = false;
+      input?.focus();
+    }
+  };
+  unlockBtn?.addEventListener("click", () => void submit());
+  input?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") void submit();
+  });
+  input?.focus();
+}
+
+/**
+ * Setup / change passphrase overlay. `mode` is "setup" (plaintext store) or
+ * "change" (already encrypted). The setup form shows the no-recovery warning
+ * and recommends exporting a .maam backup first.
+ */
+function showStorePassphraseOverlay(mode: "setup" | "change"): void {
+  closeStoreOverlay();
+  const isSetup = mode === "setup";
+  const syncPass = snapshot?.settings?.webdav?.syncPassphrase ?? "";
+  const el = storeOverlayShell(
+    t(isSetup ? "保护本地存储" : "修改存储密码"),
+    `
+    ${
+      isSetup
+        ? `<p style="margin:4px 0 12px;">${tHtml("为本地存储设置密码，账号、API Key 与代理密码将以加密形式保存在本机。")}</p>
+           <p style="margin:0 0 12px;color:#e5484d;">${tHtml("警告：忘记密码将无法恢复，只能通过 .maam 备份恢复数据。请先导出 .maam 备份。")}</p>`
+        : ""
+    }
+    ${
+      isSetup && syncPass
+        ? `<label style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">
+             <input data-store-use-sync type="checkbox" />
+             <span>${tHtml("使用同步口令")}</span>
+           </label>`
+        : ""
+    }
+    ${
+      !isSetup
+        ? `<input data-store-old-passphrase class="modal-input" type="password" autocomplete="current-password"
+             placeholder="${escapeHtml(t("旧密码"))}" style="width:100%;margin-bottom:12px;" />`
+        : ""
+    }
+    <input data-store-passphrase class="modal-input" type="password" autocomplete="new-password"
+      placeholder="${escapeHtml(t("新密码"))}" style="width:100%;margin-bottom:12px;" />
+    <input data-store-confirm class="modal-input" type="password" autocomplete="new-password"
+      placeholder="${escapeHtml(t("确认新密码"))}" style="width:100%;margin-bottom:12px;" />
+    <p data-store-error style="display:none;color:#e5484d;margin:0 0 12px;"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      ${
+        isSetup
+          ? `<button data-store-later class="btn" type="button">${tHtml("稍后再说")}</button>`
+          : `<button data-store-cancel class="btn" type="button">${tHtml("取消")}</button>`
+      }
+      <button data-store-submit class="btn primary" type="button">${tHtml(isSetup ? "启用加密" : "修改密码")}</button>
+    </div>`
+  );
+  storeOverlayEl = el;
+  const oldInput = el.querySelector<HTMLInputElement>("[data-store-old-passphrase]");
+  const passInput = el.querySelector<HTMLInputElement>("[data-store-passphrase]");
+  const confirmInput = el.querySelector<HTMLInputElement>("[data-store-confirm]");
+  const useSync = el.querySelector<HTMLInputElement>("[data-store-use-sync]");
+  const submitBtn = el.querySelector<HTMLButtonElement>("[data-store-submit]");
+  useSync?.addEventListener("change", () => {
+    if (useSync.checked && syncPass) {
+      if (passInput) passInput.value = syncPass;
+      if (confirmInput) confirmInput.value = syncPass;
+    }
+  });
+  el.querySelector<HTMLButtonElement>("[data-store-later]")?.addEventListener("click", () => {
+    setStoreSetupDismissed();
+    closeStoreOverlay();
+  });
+  el.querySelector<HTMLButtonElement>("[data-store-cancel]")?.addEventListener("click", () => {
+    closeStoreOverlay();
+  });
+  const submit = async () => {
+    const passphrase = passInput?.value ?? "";
+    const confirm = confirmInput?.value ?? "";
+    if (passphrase.length < 4) {
+      storeOverlayError(el, t("存储密码至少需要 4 个字符"));
+      return;
+    }
+    if (passphrase !== confirm) {
+      storeOverlayError(el, t("两次输入的密码不一致"));
+      return;
+    }
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      if (isSetup) {
+        snapshot = await invoke<ManagerSnapshot>("setup_store_passphrase", { passphrase });
+      } else {
+        const oldPassphrase = oldInput?.value ?? "";
+        snapshot = await invoke<ManagerSnapshot>("change_store_passphrase", {
+          oldPassphrase,
+          newPassphrase: passphrase,
+        });
+      }
+      closeStoreOverlay();
+      render();
+    } catch (err) {
+      storeOverlayError(el, String(err));
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  };
+  submitBtn?.addEventListener("click", () => void submit());
+  confirmInput?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") void submit();
+  });
+}
+
 async function bootstrap(): Promise<void> {
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
@@ -15286,6 +15508,11 @@ async function bootstrap(): Promise<void> {
   });
 
   snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  if (snapshot.storeLocked) {
+    // Encrypted store: show the lock screen instead of the app.
+    showStoreLockOverlay();
+    return;
+  }
   document.documentElement.dataset.platform = snapshot.platform;
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
   applyTheme();
@@ -15325,6 +15552,9 @@ async function bootstrap(): Promise<void> {
     });
   }
   render();
+  if (snapshot && !snapshot.storeEncrypted && !storeSetupDismissed()) {
+    showStorePassphraseOverlay("setup");
+  }
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   let lastDesktopDrawerEligible = canShowDesktopDrawer();

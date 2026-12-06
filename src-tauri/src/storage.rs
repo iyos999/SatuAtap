@@ -1,6 +1,14 @@
 use crate::providers::ProviderId;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use pbkdf2::pbkdf2_hmac;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
@@ -8,7 +16,175 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-pub const STORE_VERSION: u32 = 2;
+pub const STORE_VERSION: u32 = 3;
+
+/// Magic + version of the encrypted on-disk store envelope (accounts.json).
+/// Plaintext stores (v1/v2) carry no magic field and keep loading as before.
+/// The envelope format mirrors the sync bundle (AES-256-GCM + PBKDF2-SHA256)
+/// but uses its own magic so a local store can never be mistaken for a .maam
+/// sync bundle.
+pub const STORE_ENVELOPE_MAGIC: &str = "SATUATAP_STORE";
+pub const STORE_ENVELOPE_VERSION: u32 = 1;
+pub const STORE_PBKDF2_ITERATIONS: u32 = 120_000;
+
+/// In-memory encryption material for the on-disk store.
+/// The salt is fixed when the passphrase is set or changed; the nonce is
+/// fresh random on every save. The salt is not secret and is stored in the
+/// envelope, so decrypt can re-derive the key from the passphrase.
+#[derive(Debug, Clone)]
+pub struct StoreEncryption {
+  pub key: [u8; 32],
+  pub salt: [u8; 16],
+  pub iterations: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedStoreEnvelope {
+  pub magic: String,
+  pub version: u32,
+  pub kdf: String,
+  pub iterations: u32,
+  pub cipher: String,
+  pub salt_b64: String,
+  pub nonce_b64: String,
+  pub ciphertext_b64: String,
+  pub created_at_ms: u64,
+}
+
+/// Passphrase rules for the on-disk store lock (same bar as the sync bundle:
+/// at least 4 characters, at most 256 bytes). Strength is the user's call —
+/// the setup screen warns that a forgotten passphrase cannot be recovered.
+pub fn validate_store_passphrase(raw: &str) -> Result<String, String> {
+  let trimmed = raw.trim();
+  if trimmed.chars().count() < 4 {
+    return Err("Kata sandi penyimpanan minimal 4 karakter".to_string());
+  }
+  if trimmed.len() > 256 {
+    return Err("Kata sandi penyimpanan maksimal 256 byte".to_string());
+  }
+  Ok(trimmed.to_string())
+}
+
+pub fn derive_store_key(passphrase: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
+  let mut key = [0u8; 32];
+  pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), salt, iterations, &mut key);
+  key
+}
+
+/// Encrypt serialized store bytes with an already-derived key.
+/// A fresh random nonce is used on every call; the salt stays fixed for the
+/// lifetime of a passphrase (see `StoreEncryption`).
+pub fn encrypt_store_bytes_with_key(
+  plaintext: &[u8],
+  enc: &StoreEncryption,
+) -> Result<String, String> {
+  let mut nonce_bytes = [0u8; 12];
+  OsRng.fill_bytes(&mut nonce_bytes);
+  let cipher =
+    Aes256Gcm::new_from_slice(&enc.key).map_err(|_| "Gagal menyiapkan enkripsi penyimpanan".to_string())?;
+  let nonce = Nonce::from_slice(&nonce_bytes);
+  let ciphertext = cipher
+    .encrypt(nonce, plaintext)
+    .map_err(|_| "Gagal mengenkripsi penyimpanan".to_string())?;
+  let env = EncryptedStoreEnvelope {
+    magic: STORE_ENVELOPE_MAGIC.to_string(),
+    version: STORE_ENVELOPE_VERSION,
+    kdf: "pbkdf2-sha256".to_string(),
+    iterations: enc.iterations,
+    cipher: "aes-256-gcm".to_string(),
+    salt_b64: B64.encode(enc.salt),
+    nonce_b64: B64.encode(nonce_bytes),
+    ciphertext_b64: B64.encode(ciphertext),
+    created_at_ms: now_ms(),
+  };
+  serde_json::to_string(&env).map_err(|e| format!("Gagal membuat envelope penyimpanan: {e}"))
+}
+
+/// Encrypt serialized store bytes with a passphrase.
+/// Returns (envelope JSON, derived encryption material). A fresh salt is
+/// generated; reuse the returned material for later saves of the same store.
+pub fn encrypt_store_bytes(
+  plaintext: &[u8],
+  passphrase: &str,
+) -> Result<(String, StoreEncryption), String> {
+  let pass = validate_store_passphrase(passphrase)?;
+  let mut salt = [0u8; 16];
+  OsRng.fill_bytes(&mut salt);
+  let key = derive_store_key(&pass, &salt, STORE_PBKDF2_ITERATIONS);
+  let enc = StoreEncryption {
+    key,
+    salt,
+    iterations: STORE_PBKDF2_ITERATIONS,
+  };
+  let json = encrypt_store_bytes_with_key(plaintext, &enc)?;
+  Ok((json, enc))
+}
+
+/// Decrypt an encrypted store envelope with a passphrase.
+/// Returns (plaintext store bytes, derived encryption material). A wrong
+/// passphrase or tampered data fails here (AES-GCM authentication).
+pub fn decrypt_store_bytes(
+  envelope_json: &str,
+  passphrase: &str,
+) -> Result<(Vec<u8>, StoreEncryption), String> {
+  let pass = validate_store_passphrase(passphrase)?;
+  let trimmed = envelope_json.trim();
+  if trimmed.is_empty() {
+    return Err("Data penyimpanan terenkripsi kosong".to_string());
+  }
+  let env: EncryptedStoreEnvelope = serde_json::from_str(trimmed)
+    .map_err(|_| "Format penyimpanan terenkripsi tidak valid".to_string())?;
+  if env.magic != STORE_ENVELOPE_MAGIC || env.version != STORE_ENVELOPE_VERSION {
+    return Err("Versi penyimpanan terenkripsi tidak didukung".to_string());
+  }
+  if env.cipher != "aes-256-gcm" || env.kdf != "pbkdf2-sha256" {
+    return Err("Algoritma penyimpanan terenkripsi tidak didukung".to_string());
+  }
+  if !(10_000..=1_000_000).contains(&env.iterations) {
+    return Err("Parameter enkripsi penyimpanan tidak valid".to_string());
+  }
+  let salt_vec = B64
+    .decode(env.salt_b64.trim())
+    .map_err(|_| "Data penyimpanan rusak (salt)".to_string())?;
+  let salt: [u8; 16] = salt_vec
+    .try_into()
+    .map_err(|_| "Data penyimpanan rusak (salt)".to_string())?;
+  let nonce_bytes = B64
+    .decode(env.nonce_b64.trim())
+    .map_err(|_| "Data penyimpanan rusak (nonce)".to_string())?;
+  let ciphertext = B64
+    .decode(env.ciphertext_b64.trim())
+    .map_err(|_| "Data penyimpanan rusak (ciphertext)".to_string())?;
+  if nonce_bytes.len() != 12 {
+    return Err("Panjang nonce penyimpanan tidak valid".to_string());
+  }
+  let key = derive_store_key(&pass, &salt, env.iterations);
+  let enc = StoreEncryption {
+    key,
+    salt,
+    iterations: env.iterations,
+  };
+  let cipher =
+    Aes256Gcm::new_from_slice(&enc.key).map_err(|_| "Gagal menyiapkan dekripsi penyimpanan".to_string())?;
+  let nonce = Nonce::from_slice(&nonce_bytes);
+  let plaintext = cipher
+    .decrypt(nonce, ciphertext.as_ref())
+    .map_err(|_| "Kata sandi salah atau data penyimpanan rusak".to_string())?;
+  Ok((plaintext, enc))
+}
+
+/// True when the raw file content is an encrypted store envelope
+/// (as opposed to a plaintext v1/v2/v3 accounts.json).
+pub fn is_encrypted_store_bytes(raw: &str) -> bool {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || !trimmed.starts_with('{') {
+    return false;
+  }
+  serde_json::from_str::<EncryptedStoreEnvelope>(trimmed)
+    .map(|env| env.magic == STORE_ENVELOPE_MAGIC)
+    .unwrap_or(false)
+}
 
 fn default_true() -> bool {
   true
@@ -709,6 +885,9 @@ pub struct LoadedAccountsStore {
   pub store: AccountsStoreFile,
   pub conflicts: Vec<ConflictItem>,
   pub startup_notice: Option<String>,
+  /// True when accounts.json is an encrypted envelope: the store content is
+  /// not available until unlocked with the passphrase.
+  pub locked: bool,
 }
 
 pub fn now_ms() -> u64 {
@@ -765,7 +944,7 @@ fn parse_key_or_legacy_muse(val: &Value) -> Option<AccountKey> {
   Some(AccountKey { provider_id, uuid })
 }
 
-fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> {
+pub(crate) fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> {
   let obj = root
     .as_object()
     .ok_or_else(|| "accounts.json 根节点不是对象".to_string())?;
@@ -1873,11 +2052,25 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
   ))
 }
 
-pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), String> {
+/// Atomically persist the store. With `enc = Some(..)` the file is written as
+/// an encrypted envelope (fresh nonce per save, fixed salt); with `None` it is
+/// written as plaintext pretty JSON (legacy behaviour, used for unencrypted
+/// stores and for the migration save of old files).
+pub fn save_store_atomic(
+  path: &Path,
+  store: &AccountsStoreFile,
+  enc: Option<&StoreEncryption>,
+) -> Result<(), String> {
   if let Some(parent) = path.parent() {
     fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
   }
-  let bytes = serde_json::to_vec_pretty(store).map_err(|e| format!("序列化配置失败: {e}"))?;
+  let bytes = match enc {
+    Some(e) => {
+      let plain = serde_json::to_vec(store).map_err(|e| format!("序列化配置失败: {e}"))?;
+      encrypt_store_bytes_with_key(&plain, e)?.into_bytes()
+    }
+    None => serde_json::to_vec_pretty(store).map_err(|e| format!("序列化配置失败: {e}"))?,
+  };
   let tmp_name = format!(
     ".accounts.json.tmp.{}",
     Uuid::new_v4().simple()
@@ -1906,6 +2099,7 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
       store: AccountsStoreFile::default(),
       conflicts: Vec::new(),
       startup_notice: None,
+      locked: false,
     };
   }
 
@@ -1916,9 +2110,21 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
         store: AccountsStoreFile::default(),
         conflicts: Vec::new(),
         startup_notice: Some(format!("读取 accounts.json 失败，已回退管理页: {err}")),
+        locked: false,
       };
     }
   };
+
+  // Encrypted store: content stays on disk until unlocked with the passphrase.
+  // The store is reported empty + locked; nothing secret is loaded into memory.
+  if is_encrypted_store_bytes(&raw) {
+    return LoadedAccountsStore {
+      store: AccountsStoreFile::default(),
+      conflicts: Vec::new(),
+      startup_notice: Some("Penyimpanan lokal terkunci — masukkan kata sandi untuk membuka".to_string()),
+      locked: true,
+    };
+  }
 
   let parsed: Value = match serde_json::from_str(&raw) {
     Ok(v) => v,
@@ -1927,6 +2133,7 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
         store: AccountsStoreFile::default(),
         conflicts: Vec::new(),
         startup_notice: Some("本地 accounts.json 配置损坏，已回退管理页".to_string()),
+        locked: false,
       };
     }
   };
@@ -1938,6 +2145,7 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
         store: AccountsStoreFile::default(),
         conflicts: Vec::new(),
         startup_notice: Some(format!("解析 accounts.json 失败（{reason}），已回退管理页")),
+        locked: false,
       };
     }
   };
@@ -1949,15 +2157,17 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
       store,
       conflicts,
       startup_notice: Some("检测到账号 UUID 归属冲突，已停留在管理页等待处理".to_string()),
+      locked: false,
     };
   }
 
   if migrated {
-    if let Err(err) = save_store_atomic(path, &store) {
+    if let Err(err) = save_store_atomic(path, &store, None) {
       return LoadedAccountsStore {
         store,
         conflicts: Vec::new(),
         startup_notice: Some(format!("旧版 Muse 配置原子迁移写盘失败: {err}")),
+        locked: false,
       };
     }
   }
@@ -1966,6 +2176,7 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
     store,
     conflicts: Vec::new(),
     startup_notice: None,
+    locked: false,
   }
 }
 
@@ -2498,5 +2709,109 @@ mod tests {
     });
     let (migrated_high, _) = migrate_from_value(zoom_high).expect("migrate high zoom");
     assert_eq!(migrated_high.settings.ui_zoom_percent, 150);
+  }
+
+  #[test]
+  fn store_envelope_round_trip_and_wrong_passphrase() {
+    use super::{
+      decrypt_store_bytes, encrypt_store_bytes, is_encrypted_store_bytes, STORE_ENVELOPE_MAGIC,
+    };
+    let store = super::AccountsStoreFile {
+      version: super::STORE_VERSION,
+      ..Default::default()
+    };
+    let plain = serde_json::to_vec(&store).expect("serialize store");
+    let (envelope, enc) = encrypt_store_bytes(&plain, "kunci-rahasia-123").expect("encrypt store");
+    assert!(is_encrypted_store_bytes(&envelope));
+    assert!(envelope.contains(STORE_ENVELOPE_MAGIC));
+    // Plaintext must not leak into the envelope.
+    assert!(!envelope.contains("promptTemplates"));
+    let (decrypted, enc2) = decrypt_store_bytes(&envelope, "kunci-rahasia-123").expect("decrypt store");
+    assert_eq!(decrypted, plain);
+    assert_eq!(enc.key, enc2.key);
+    assert_eq!(enc.salt, enc2.salt);
+    assert_eq!(enc.iterations, enc2.iterations);
+    // Wrong passphrase must fail (AES-GCM authentication).
+    assert!(decrypt_store_bytes(&envelope, "kata-sandi-salah").is_err());
+    // Too-short passphrase must be rejected at encrypt time.
+    assert!(encrypt_store_bytes(&plain, "abc").is_err());
+  }
+
+  #[test]
+  fn store_envelope_tamper_detection() {
+    use super::{decrypt_store_bytes, encrypt_store_bytes};
+    let plain = b"{\"version\":3,\"accounts\":[]}";
+    let (envelope, _) = encrypt_store_bytes(plain, "kunci-rahasia-123").expect("encrypt store");
+    let mut tampered: serde_json::Value =
+      serde_json::from_str(&envelope).expect("parse envelope");
+    // Flip one character of the ciphertext: GCM auth must reject it.
+    let ct = tampered["ciphertextB64"].as_str().expect("ciphertext field").to_string();
+    let mut chars: Vec<char> = ct.chars().collect();
+    chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+    tampered["ciphertextB64"] = serde_json::Value::String(chars.into_iter().collect());
+    let tampered_json = serde_json::to_string(&tampered).expect("serialize tampered");
+    assert!(decrypt_store_bytes(&tampered_json, "kunci-rahasia-123").is_err());
+  }
+
+  #[test]
+  fn store_save_load_round_trip_encrypted_and_plaintext_migration() {
+    use super::{
+      decrypt_store_bytes, is_encrypted_store_bytes, load_or_migrate_store, save_store_atomic,
+      AccountsStoreFile,
+    };
+    let dir = std::env::temp_dir().join(format!("satuatap-store-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("accounts.json");
+
+    // Legacy plaintext v2 file loads as before (not locked).
+    let legacy = serde_json::json!({
+      "version": 2,
+      "accounts": [{
+        "providerId": "muse",
+        "uuid": "00000000-0000-4000-8000-000000000001",
+        "alias": "lama"
+      }]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+    let loaded = load_or_migrate_store(&path);
+    assert!(!loaded.locked);
+    assert_eq!(loaded.store.accounts.len(), 1);
+    assert_eq!(loaded.store.accounts[0].alias, "lama");
+    assert_eq!(loaded.store.version, super::STORE_VERSION);
+
+    // Encrypt in place (as setup_store_passphrase does) and reload: locked.
+    let plain = serde_json::to_vec(&loaded.store).unwrap();
+    let (envelope, enc) = super::encrypt_store_bytes(&plain, "kunci-rahasia-123").unwrap();
+    std::fs::write(&path, &envelope).unwrap();
+    assert!(is_encrypted_store_bytes(&envelope));
+    let locked = load_or_migrate_store(&path);
+    assert!(locked.locked);
+    assert!(locked.store.accounts.is_empty());
+
+    // Unlock with the right passphrase and re-save through the atomic writer.
+    let (decrypted, enc2) = decrypt_store_bytes(
+      &std::fs::read_to_string(&path).unwrap(),
+      "kunci-rahasia-123",
+    )
+    .unwrap();
+    let (store, _) =
+      super::migrate_from_value(serde_json::from_slice(&decrypted).unwrap()).unwrap();
+    assert_eq!(store.accounts.len(), 1);
+    save_store_atomic(&path, &store, Some(&enc2)).expect("re-save encrypted");
+    assert!(is_encrypted_store_bytes(&std::fs::read_to_string(&path).unwrap()));
+    // Saving again with the same key must still decrypt (fresh nonce, same salt).
+    save_store_atomic(&path, &store, Some(&enc)).expect("re-save encrypted again");
+    let (decrypted2, _) = decrypt_store_bytes(
+      &std::fs::read_to_string(&path).unwrap(),
+      "kunci-rahasia-123",
+    )
+    .unwrap();
+    assert_eq!(decrypted2, serde_json::to_vec(&store).unwrap());
+
+    // Plaintext save path still works for unencrypted stores.
+    let plain_store = AccountsStoreFile::default();
+    save_store_atomic(&path, &plain_store, None).expect("save plaintext");
+    assert!(!is_encrypted_store_bytes(&std::fs::read_to_string(&path).unwrap()));
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-unlock-store"
+description = "Enables the unlock_store command without any pre-configured scope."
+commands.allow = ["unlock_store"]
+
+[[permission]]
+identifier = "deny-unlock-store"
+description = "Denies the unlock_store command without any pre-configured scope."
+commands.deny = ["unlock_store"]

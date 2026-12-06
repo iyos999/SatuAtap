@@ -1,4 +1,4 @@
-package com.ldjx.accountmanager
+package id.iyos999.satuatap
 
 import android.app.Activity
 import android.content.Intent

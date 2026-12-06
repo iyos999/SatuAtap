@@ -378,6 +378,13 @@ export interface ManagerSnapshot {
   protocolCaptureEnabled?: boolean;
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];
+  storeLocked?: boolean;
+  storeEncrypted?: boolean;
+}
+
+export interface StoreLockState {
+  locked: boolean;
+  encrypted: boolean;
 }
 
 export interface UpdateCheckResult {

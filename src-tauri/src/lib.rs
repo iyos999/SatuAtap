@@ -49,6 +49,45 @@ async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<Manage
 }
 
 #[tauri::command]
+async fn get_lock_state(
+  mgr: State<'_, Arc<SessionManager>>,
+) -> Result<session_manager::StoreLockState, String> {
+  Ok(mgr.store_lock_state().await)
+}
+
+#[tauri::command]
+async fn unlock_store(
+  mgr: State<'_, Arc<SessionManager>>,
+  passphrase: String,
+) -> Result<ManagerSnapshot, String> {
+  mgr.unlock_store(&passphrase).await
+}
+
+#[tauri::command]
+async fn setup_store_passphrase(
+  mgr: State<'_, Arc<SessionManager>>,
+  passphrase: String,
+) -> Result<ManagerSnapshot, String> {
+  mgr.setup_store_passphrase(&passphrase).await
+}
+
+#[tauri::command]
+async fn change_store_passphrase(
+  mgr: State<'_, Arc<SessionManager>>,
+  old_passphrase: String,
+  new_passphrase: String,
+) -> Result<ManagerSnapshot, String> {
+  mgr
+    .change_store_passphrase(&old_passphrase, &new_passphrase)
+    .await
+}
+
+#[tauri::command]
+async fn lock_store(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
+  Ok(mgr.lock_store().await)
+}
+
+#[tauri::command]
 async fn select_provider(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -710,18 +749,19 @@ async fn set_app_language(
   if webview.label() != "manager" {
     return Err("Only the account manager can change the app language".to_string());
   }
-  let english = match language.as_str() {
-    "en" => true,
-    "zh-CN" => false,
+  let (english, normalized_lang) = match language.as_str() {
+    "id" => (false, "id"),
+    "en" => (true, "en"),
+    "zh-CN" => (false, "zh-CN"),
     _ => return Err("Unsupported app language".to_string()),
   };
 
   #[cfg(desktop)]
   {
     let (toggle, quit, tooltip) = if english {
-      ("Show / Hide Window", "Quit 叠号", "叠号 · AI Account Manager")
+      ("Show / Hide Window", "Quit SatuAtap", "SatuAtap · AI Account Manager")
     } else {
-      ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
+      ("Tampilkan / Sembunyikan Jendela", "Keluar dari SatuAtap", "SatuAtap · Pengelola Multi-Akun AI")
     };
     let items = app.state::<TrayItems>();
     items.toggle.set_text(toggle).map_err(|err| err.to_string())?;
@@ -732,7 +772,7 @@ async fn set_app_language(
   }
 
   #[cfg(mobile)]
-  platform::mobile::set_ui_language(&app, english).await?;
+  platform::mobile::set_ui_language(&app, normalized_lang).await?;
 
   Ok(())
 }
@@ -1804,24 +1844,24 @@ fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
       std::path::PathBuf::from(home)
         .join("Library")
         .join("Application Support")
-        .join("com.ldjx.accountmanager")
+        .join("id.iyos999.satuatap")
     });
   }
   #[cfg(windows)]
   {
     return std::env::var_os("APPDATA")
-      .map(|appdata| std::path::PathBuf::from(appdata).join("com.ldjx.accountmanager"));
+      .map(|appdata| std::path::PathBuf::from(appdata).join("id.iyos999.satuatap"));
   }
   #[cfg(all(not(target_os = "macos"), not(windows)))]
   {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-      return Some(std::path::PathBuf::from(xdg).join("com.ldjx.accountmanager"));
+      return Some(std::path::PathBuf::from(xdg).join("id.iyos999.satuatap"));
     }
     std::env::var_os("HOME").map(|home| {
       std::path::PathBuf::from(home)
         .join(".local")
         .join("share")
-        .join("com.ldjx.accountmanager")
+        .join("id.iyos999.satuatap")
     })
   }
 }
@@ -1890,9 +1930,9 @@ pub fn run() {
         use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-        let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+        let toggle_item = MenuItem::with_id(app, "tray_toggle", "Tampilkan / Sembunyikan Jendela", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", "Keluar dari SatuAtap", true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -1901,7 +1941,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号 · AI 助手账号切换器")
+          .tooltip("SatuAtap · Pengelola Multi-Akun AI")
           .show_menu_on_left_click(false)
           .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
@@ -2059,6 +2099,11 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       get_manager_state,
+      get_lock_state,
+      unlock_store,
+      setup_store_passphrase,
+      change_store_passphrase,
+      lock_store,
       select_provider,
       add_account,
       rename_account,
